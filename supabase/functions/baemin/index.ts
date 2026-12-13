@@ -434,9 +434,19 @@ async function checkSessionAlerts(): Promise<void> {
     }
 
     // 슬롯 달성/실패 판정 (2026-12-13 박동민 승인 — 기준은 완료 건수)
-    // 세션 종료 시점에 완료 건수와 세션 목표를 비교해 세션마다 한 번만 발송한다.
-    // - 아침점심: morning_end(평일 13시/주말 14시) 도달 시, 오후논피크: afternoon_end(17시) 도달 시
-    // - 저녁: evening_end(20시) 도달 시, 심야: 세션 종료가 24시라 시간 비교가 안 돼, 마지막 시간(23시) 첫 체크 시 판정한다.
+    // [변경 2026-12-13 박동민 지시] 종료 시각 스냅샷 판정에서 "남은 배달 소진 후 판정"으로 변경.
+    // - 세션 종료 시각이 돼도 해당 세션 진행중(남은 배달)이 있으면 판정하지 않고 미룬다.
+    // - 진행중이 0이 되면 그때의 완료 건수로 달성·실패를 판정해 발송한다.
+    // - 상한: 종료 시각 + 1시간이 지나도 진행중이 남아 있으면 그 시점의 완료 건수로 판정한다.
+    //   상한으로 판정한 경우 메시지 뒤에 "(진행중 N건·마감 1시간 경과)"를 붙인다.
+    // - 심야는 종료가 24시라 판정 시작을 23시로 하고, 상한은 다음날 01시(kstHour 1, 09시 이전)이다.
+    //   단, 자정을 넘기면 수집기 스냅샷이 새 날짜 데이터로 바뀌어 심야 완료수가 리셋되므로,
+    //   심야는 스냅샷 날짜(updatedAt)가 슬롯 날짜(today)와 같을 때만 판정한다. 날짜가 바뀌었으면
+    //   잘못된 "실패"를 보내는 것보다 판정하지 않는 쪽을 택한다.
+    // 진행중 출처: getDataJson()의 data.slotProgress[cfg.id] — updateSlotProgress가
+    // 배민 API 전체 진행중(inProgressCount)을 세션별로 배분해 KV SLOT_PROG_V1에 저장한 값이다.
+    // (저녁 완료 키가 totalDinnerCompleted인 것처럼, 진행중 키도 세션 id와 같은
+    //  morning/afternoon/evening/night이다.) slotProgress가 없으면 0으로 간주해 바로 판정한다.
     // 발송 완료 플래그는 session_alert_v2와 별도 키(slot_alert_v2_YYYY-MM-DD)에 저장한다.
     // 저녁은 마일스톤 알림(SESSION_ALERT_CONFIG)에는 넣지 않고 슬롯 판정용 목록에만 추가한다.
     // 저녁 완료 건수 키는 수집기가 저녁을 dinner로 보내기 때문에 totalDinnerCompleted이다.
@@ -448,20 +458,36 @@ async function checkSessionAlerts(): Promise<void> {
     } catch {}
     const SLOT_CONFIG = [...SESSION_ALERT_CONFIG, { id: 'evening', name: '저녁', totalKey: 'totalDinnerCompleted' }];
     const SLOT_END_HOUR: Record<string, number> = { morning: mEnd, afternoon: aEnd, evening: eEnd, night: 23 };
+    const SLOT_CAP_HOUR: Record<string, number> = { morning: mEnd + 1, afternoon: aEnd + 1, evening: eEnd + 1, night: 1 };
+    const slotProg: Record<string, number> = ((data as any).slotProgress || {}) as Record<string, number>;
+    const snapDate = typeof (data as any).updatedAt === 'string' ? (data as any).updatedAt.slice(0, 10) : '';
     for (const cfg of SLOT_CONFIG) {
       if (slotState[cfg.id] === 1) continue;
       const endHour = SLOT_END_HOUR[cfg.id];
-      if (typeof endHour !== 'number' || kstHour < endHour) continue;
+      if (typeof endHour !== 'number') continue;
+      // 판정 구간: 종료 시각 이후. 심야는 자정을 넘겨 다음날 01시 상한까지 이어진다
+      // (09시 이전 — slot_state 키 날짜가 바뀌기 전).
+      const inWindow = cfg.id === 'night' ? (kstHour >= endHour || kstHour < 9) : (kstHour >= endHour);
+      if (!inWindow) continue;
+      // 심야 자정 경계: 스냅샷 날짜가 슬롯 날짜와 다르면 새 날짜 데이터라 판정하지 않는다.
+      if (cfg.id === 'night' && snapDate && snapDate !== today) continue;
       const target = typeof data.targets[cfg.id] === 'object' ? data.targets[cfg.id][data.dayIdx] : data.targets[cfg.id];
       const done = data.total[cfg.totalKey] || 0;
       if (typeof target !== 'number' || target <= 0) continue;
+      const inProg = typeof slotProg[cfg.id] === 'number' ? slotProg[cfg.id] : 0;
+      const capHour = SLOT_CAP_HOUR[cfg.id];
+      const pastCap = cfg.id === 'night' ? (kstHour >= capHour && kstHour < 9) : (kstHour >= capHour);
+      // 남은 배달이 있으면 상한까지 미룬다.
+      if (inProg > 0 && !pastCap) continue;
       // 중복 발송 방지: 발송 직전 상태 재확인 (수집기 2대 race 대응)
       const verifySlotRaw = await getProp(slotStateKey);
       const vslot = verifySlotRaw ? JSON.parse(verifySlotRaw) : {};
       if (vslot[cfg.id] === 1) continue;
+      const capped = inProg > 0 && pastCap;
+      const capMark = capped ? ` (진행중 ${inProg}건·마감 1시간 경과)` : '';
       const slotMsg = done >= target
-        ? `${cfg.name} 슬롯 달성 (목표 ${target}·실적 ${done})`
-        : `${cfg.name} 슬롯 실패 (목표 ${target}·실적 ${done}·${target - done}건 부족)`;
+        ? `${cfg.name} 슬롯 달성 (목표 ${target}·실적 ${done})${capMark}`
+        : `${cfg.name} 슬롯 실패 (목표 ${target}·실적 ${done}·${target - done}건 부족)${capMark}`;
       await notifySessionTelegram(slotMsg);
       await notifyDiscord(slotMsg);
       slotState[cfg.id] = 1;
