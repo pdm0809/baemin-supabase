@@ -1,0 +1,8 @@
+.env
+.api_key
+.telegram_chat_id
+.test_admin_key
+supabase/.temp/
+*.bak-*
+pw-test-results.md
+pw-test.mjs
